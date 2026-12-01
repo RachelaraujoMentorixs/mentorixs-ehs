@@ -5,6 +5,7 @@
 # Pode rodar de novo à vontade: não duplica nada.
 set -euo pipefail
 SITE="$HOME/mentorixs-ehs"
+CFG="$HOME/mentorixs-ehs-cfg"
 EPI="$HOME/mentorixs-epi-servidor/mentorixs"
 ETAPA=${1:-ip}
 [ -f "$SITE/index.html" ] || { echo "Não achei o site em $SITE (rode: cd ~ && gh repo clone mentorixs-ehs)"; exit 1; }
@@ -18,7 +19,22 @@ if '/srv/ehs' not in s:
     s = s.replace("      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n", "      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - ${EHS_SITE:-/root/mentorixs-ehs}:/srv/ehs:ro\n", 1)
     open(p, 'w').write(s); print("compose: pasta do site ligada")
 else: print("compose: já estava ligado")
+s = open(p).read()
+if '/srv/ehs-cfg' not in s:
+    s = s.replace("      - ${EHS_SITE:-/root/mentorixs-ehs}:/srv/ehs:ro\n", "      - ${EHS_SITE:-/root/mentorixs-ehs}:/srv/ehs:ro\n      - ${EHS_CFG:-/root/mentorixs-ehs-cfg}:/srv/ehs-cfg:ro\n", 1)
+    open(p, 'w').write(s); print("compose: pasta da configuração ligada")
 PY
+grep -q '^EHS_CFG=' "$EPI/.env" || echo "EHS_CFG=$CFG" >> "$EPI/.env"
+
+# 1b) a configuração que o servidor entrega é a do site + o endereço do EPI neste mesmo servidor (o EPI completo, no mesmo endereço)
+mkdir -p "$CFG"
+cat > /usr/local/bin/mentorixs-ehs-config <<SH
+#!/usr/bin/env bash
+sed "s#modo: 'producao',#modo: 'producao', epiApiUrl: window.location.origin,#" "$SITE/config.js" > "$CFG/config.js.novo" && mv "$CFG/config.js.novo" "$CFG/config.js"
+SH
+chmod +x /usr/local/bin/mentorixs-ehs-config
+mentorixs-ehs-config
+grep -q epiApiUrl "$CFG/config.js" || { echo "Não consegui montar a configuração (config.js do site mudou de formato)"; exit 1; }
 grep -q '^EHS_SITE=' "$EPI/.env" || echo "EHS_SITE=$SITE" >> "$EPI/.env"
 
 # 2) o Caddy serve o site e manda /api para o servidor do EPI
@@ -32,6 +48,12 @@ BLOCO='	encode gzip
 	handle @api {
 		reverse_proxy api:3335
 	}
+	@cfg path /config.js
+	handle @cfg {
+		root * /srv/ehs-cfg
+		header Cache-Control "no-cache"
+		file_server
+	}
 	handle {
 		root * /srv/ehs
 		try_files {path} /index.html
@@ -42,8 +64,19 @@ if [ "$ETAPA" = "dominio" ] && ! grep -q '^ehs.mentorixs.com.br {' "$EPI/Caddyfi
   printf '\n# Endereço do sistema (etapa 2)\nehs.mentorixs.com.br {\n%s\n}\n' "$BLOCO" >> "$EPI/Caddyfile"; echo "Caddyfile: bloco do endereço criado"
 fi
 
+# 2b) blocos que já existiam (etapa 1 de antes) ganham a entrega da configuração
+python3 - "$EPI/Caddyfile" <<'PY'
+import re, sys
+p = sys.argv[1]; s = open(p).read()
+api = "\t@api path /api/*\n\thandle @api {\n\t\treverse_proxy api:3335\n\t}\n"
+cfg = "\t@cfg path /config.js\n\thandle @cfg {\n\t\troot * /srv/ehs-cfg\n\t\theader Cache-Control \"no-cache\"\n\t\tfile_server\n\t}\n"
+n = len(re.findall(re.escape(api) + r"(?!\t@cfg)", s))
+if n:
+    s = re.sub(re.escape(api) + r"(?!\t@cfg)", lambda m: api + cfg, s); open(p, 'w').write(s); print("Caddyfile: configuração do EPI ligada em", n, "bloco(s) existente(s)")
+PY
+
 # 3) o site se atualiza sozinho a cada 2 minutos (puxa o que foi publicado no GitHub)
-echo "*/2 * * * * root HOME=/root git -C $SITE pull -q --ff-only >> /var/log/mentorixs-ehs-site.log 2>&1" > /etc/cron.d/mentorixs-ehs-site
+echo "*/2 * * * * root HOME=/root git -C $SITE pull -q --ff-only >> /var/log/mentorixs-ehs-site.log 2>&1 && /usr/local/bin/mentorixs-ehs-config" > /etc/cron.d/mentorixs-ehs-site
 
 # 4) reinicia só o Caddy
 cd "$EPI/.."
